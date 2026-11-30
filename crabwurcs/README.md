@@ -30,14 +30,14 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crabwurcs = "0.4.0"
+crabwurcs = "0.4.1"
 ```
 
 For optional RDKit backend support:
 
 ```toml
 [dependencies]
-crabwurcs = { version = "0.4.0", features = ["rdkit-backend"] }
+crabwurcs = { version = "0.4.1", features = ["rdkit-backend"] }
 ```
 
 ## Quick Start

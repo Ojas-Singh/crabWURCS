@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-11-30
 
 Fixes found by reading 2,891 wwPDB archive entries (lectin–glycan
 complexes) as mmCIF.
