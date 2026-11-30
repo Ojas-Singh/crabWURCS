@@ -23,7 +23,7 @@ needed.
 
 ```toml
 [dependencies]
-crabwurcs = "0.4.0"
+crabwurcs = "0.4.1"
 ```
 
 ```rust
