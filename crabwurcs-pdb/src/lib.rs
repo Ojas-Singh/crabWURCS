@@ -12,10 +12,12 @@
 //! A residue whose name is a known sugar but whose ring atoms are missing is
 //! read from its name, as before.
 
+mod cif;
 mod geometry;
 mod names;
 mod reading;
 
+use cif::ConnectionRecords;
 use crabwurcs_core::{
     CarbonPosition, Linkage, Modification, Monosaccharide, ResidueGraph, residue_from_kind,
 };
@@ -277,6 +279,10 @@ pub struct PdbResidueReference {
 
 #[derive(Debug, Clone)]
 pub struct ExtractedGlycan {
+    /// `chain/residue/number` of the residue the glycan is attached to: the
+    /// one an explicit record (`LINK`, `CONECT`, mmCIF `_struct_conn`) bonds
+    /// it to, or, in a file that records no connections, the one bonded by
+    /// distance to the anomeric carbon of its root; otherwise its root.
     pub attachment_site: Option<String>,
     pub graph: ResidueGraph,
 }
@@ -286,6 +292,7 @@ pub struct ExtractedGlycan {
 /// callers that only need the graph.
 #[derive(Debug, Clone)]
 pub struct ExtractedGlycanWithProvenance {
+    /// As [`ExtractedGlycan::attachment_site`].
     pub attachment_site: Option<String>,
     pub graph: ResidueGraph,
     pub residues: Vec<PdbResidueReference>,
@@ -394,18 +401,12 @@ pub fn read_glycans_from_file(
             extension.eq_ignore_ascii_case("cif") || extension.eq_ignore_ascii_case("mmcif")
         });
     if mmcif_extension {
-        use pdbtbx::ReadOptions;
-
-        let path_str = path.to_string_lossy();
-        let (pdb, _errors) = ReadOptions::default()
-            .set_level(pdbtbx::StrictnessLevel::Loose)
-            .set_only_first_model(true)
-            .read(path_str.as_ref())
-            .map_err(|e| PdbError::ParseError(format!("cannot parse file: {:?}", e)))?;
+        let pdb = parse_structure(&contents, true, "cannot parse file")?;
         return read_structure(
             &pdb,
             &raw_pdb_residue_names(&contents),
             &raw_pdb_bonds(&contents),
+            &cif::mmcif_connections(&contents),
             options,
         );
     }
@@ -420,9 +421,6 @@ pub fn read_glycans_from_str(
     is_mmcif: bool,
     options: &PdbReadOptions,
 ) -> PdbResult<PdbReading> {
-    use pdbtbx::{Format, ReadOptions, StrictnessLevel};
-    use std::io::BufReader;
-
     let filtered;
     let contents = if is_mmcif {
         contents
@@ -430,20 +428,69 @@ pub fn read_glycans_from_str(
         filtered = pdb_records_used(contents);
         filtered.as_str()
     };
-    let format = if is_mmcif { Format::Mmcif } else { Format::Pdb };
-    let reader = BufReader::new(contents.as_bytes());
-    let (pdb, _errors) = ReadOptions::default()
-        .set_level(StrictnessLevel::Loose)
-        .set_format(format)
-        .set_only_first_model(true)
-        .read_raw(reader)
-        .map_err(|e| PdbError::ParseError(format!("cannot parse: {:?}", e)))?;
+    let pdb = parse_structure(contents, is_mmcif, "cannot parse")?;
+    let connections = if is_mmcif {
+        cif::mmcif_connections(contents)
+    } else {
+        cif::pdb_connections(contents)
+    };
     read_structure(
         &pdb,
         &raw_pdb_residue_names(contents),
         &raw_pdb_bonds(contents),
+        &connections,
         options,
     )
+}
+
+/// Parse with pdbtbx, first model only. The extractor uses no crystal
+/// items, so an mmCIF file whose space-group items disagree (archive entries
+/// such as 31NP state an H-M symbol and a Hall symbol that pdbtbx reads as
+/// different groups) is read again without them, and one with an unknown
+/// (`?`) space group or cell is read without them at once (pdbtbx would
+/// panic). Any other error, and any error that remains on the second
+/// reading, is reported.
+fn parse_structure(contents: &str, is_mmcif: bool, context: &str) -> PdbResult<pdbtbx::PDB> {
+    use pdbtbx::{Format, ReadOptions, StrictnessLevel};
+    use std::io::BufReader;
+
+    let read = |text: &str| {
+        ReadOptions::default()
+            .set_level(StrictnessLevel::Loose)
+            .set_format(if is_mmcif { Format::Mmcif } else { Format::Pdb })
+            .set_only_first_model(true)
+            .read_raw(BufReader::new(text.as_bytes()))
+            .map(|(pdb, _warnings)| pdb)
+    };
+    let error =
+        |errors: Vec<pdbtbx::PDBError>| PdbError::ParseError(format!("{context}: {:?}", errors));
+    if is_mmcif
+        && cif::has_unknown_crystal_item(contents)
+        && let Some(stripped) = cif::without_crystal_items(contents)
+    {
+        return read(&stripped).map_err(error);
+    }
+    match read(contents) {
+        Ok(pdb) => Ok(pdb),
+        Err(errors) if is_mmcif && only_space_group_mismatches(&errors) => {
+            match cif::without_crystal_items(contents) {
+                Some(stripped) => read(&stripped).map_err(error),
+                None => Err(error(errors)),
+            }
+        }
+        Err(errors) => Err(error(errors)),
+    }
+}
+
+/// Whether every error that stops a loose reading is pdbtbx's space-group
+/// mismatch.
+fn only_space_group_mismatches(errors: &[pdbtbx::PDBError]) -> bool {
+    let mut failing = errors
+        .iter()
+        .filter(|error| error.fails(pdbtbx::StrictnessLevel::Loose))
+        .peekable();
+    failing.peek().is_some()
+        && failing.all(|error| error.short_description() == "Space group does not match")
 }
 
 fn raw_pdb_bonds(contents: &str) -> Vec<(usize, usize)> {
@@ -538,38 +585,204 @@ struct Link {
     child: usize,
     parent_position: u8,
     child_position: u8,
+    /// WURCS MAP of a bridge other than oxygen: `*S*` for a thioglycoside,
+    /// `*N*` for an N-glycosidic bond between sugars.
+    bridge: Option<&'static str>,
+}
+
+/// The bridge MAP of a glycosidic bond through `element`; `None` for O.
+fn glycosidic_bridge(element: &str) -> Option<&'static str> {
+    match element {
+        "S" => Some("*S*"),
+        "N" => Some("*N*"),
+        _ => None,
+    }
+}
+
+/// Residues that never name an attachment perceived from distances: water,
+/// GLYCAM's reducing-end hydroxyl and its O-substituent residues.
+const NOT_AN_AGLYCONE: [&str; 12] = [
+    "HOH", "WAT", "DOD", "H2O", "TIP", "TIP3", "SOL", "ROH", "SO3", "MEX", "ACX", "PCX",
+];
+
+/// Longest distance (Å) from an anomeric carbon to an atom of another residue
+/// read as a bond to an aglycone when the file records no connections: a
+/// C–N, C–O or C–C single bond is 1.43–1.54 Å, a C–S one 1.82 Å.
+fn attachment_distance(element: &str) -> Option<f64> {
+    match element {
+        "N" | "O" | "C" => Some(1.75),
+        "S" => Some(2.0),
+        _ => None,
+    }
+}
+
+/// Heavy atoms of two residues closer than this (Å) are one atom modelled
+/// twice.
+const SAME_ATOM: f64 = 0.6;
+
+/// Residues modelled as alternatives of another residue at the same place:
+/// an α and a β anomer deposited as two residues (4D52: `GXL` 1316 and
+/// `GIV` 2316 on the same atoms; 1AXZ: `GLA` 401 in alternative location A,
+/// `GAL` 402 in B). Read together, their atoms bond to each other and every
+/// centre becomes unreadable. Two HETATM residues are alternatives when three
+/// or more of their heavy atoms lie within [`SAME_ATOM`] of each other; of
+/// each such set, the residue of the first alternative location is kept,
+/// then the one of higher occupancy, then the first in the file. The
+/// residues returned are keys (addresses) of pdbtbx residues.
+fn alternative_residues(located: &[pdbtbx::AtomConformerResidueChainModel<'_>]) -> HashSet<usize> {
+    struct Candidate {
+        order: usize,
+        alternative: Option<String>,
+        occupancy: f64,
+        atoms: usize,
+    }
+    let mut candidates: HashMap<usize, Candidate> = HashMap::new();
+    // Heavy atoms by grid cell: (residue, position).
+    type Cell = (i64, i64, i64);
+    let mut grid: HashMap<Cell, Vec<(usize, [f64; 3])>> = HashMap::new();
+    let cell = |position: [f64; 3]| {
+        (
+            (position[0] / SAME_ATOM).floor() as i64,
+            (position[1] / SAME_ATOM).floor() as i64,
+            (position[2] / SAME_ATOM).floor() as i64,
+        )
+    };
+    let mut overlaps: HashMap<(usize, usize), usize> = HashMap::new();
+    for hierarchy in located {
+        let atom = hierarchy.atom();
+        if !atom.hetero() {
+            continue;
+        }
+        let hydrogen = match atom.element() {
+            Some(element) => element.symbol().eq_ignore_ascii_case("H"),
+            None => matches!(element_from_name(atom.name()).as_str(), "H" | "D"),
+        };
+        if hydrogen {
+            continue;
+        }
+        let key = std::ptr::from_ref(hierarchy.residue()) as usize;
+        let order = candidates.len();
+        let candidate = candidates.entry(key).or_insert_with(|| Candidate {
+            order,
+            alternative: hierarchy
+                .conformer()
+                .alternative_location()
+                .map(str::to_string),
+            occupancy: 0.0,
+            atoms: 0,
+        });
+        candidate.occupancy += atom.occupancy();
+        candidate.atoms += 1;
+        let position = [atom.x(), atom.y(), atom.z()];
+        let (x, y, z) = cell(position);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for (other, other_position) in
+                        grid.get(&(x + dx, y + dy, z + dz)).into_iter().flatten()
+                    {
+                        if *other != key
+                            && geometry::distance(position, *other_position) < SAME_ATOM
+                        {
+                            *overlaps
+                                .entry((key.min(*other), key.max(*other)))
+                                .or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry((x, y, z)).or_default().push((key, position));
+    }
+    let mut partners: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (&(first, second), &count) in &overlaps {
+        if count >= 3 {
+            partners.entry(first).or_default().push(second);
+            partners.entry(second).or_default().push(first);
+        }
+    }
+    let rank = |key: &usize| {
+        let candidate = &candidates[key];
+        (
+            candidate.alternative.is_some(),
+            candidate.alternative.clone(),
+            std::cmp::Reverse(
+                (candidate.occupancy / candidate.atoms.max(1) as f64 * 1000.0).round() as i64,
+            ),
+            candidate.order,
+        )
+    };
+    let mut ranked = partners.keys().copied().collect::<Vec<_>>();
+    ranked.sort_by_key(rank);
+    let mut kept: HashSet<usize> = HashSet::new();
+    let mut dropped: HashSet<usize> = HashSet::new();
+    for key in ranked {
+        if partners[&key].iter().any(|other| kept.contains(other)) {
+            dropped.insert(key);
+        } else {
+            kept.insert(key);
+        }
+    }
+    dropped
 }
 
 fn read_structure(
     pdb: &pdbtbx::PDB,
     raw_names: &HashMap<(isize, String), String>,
     raw_bonds: &[(usize, usize)],
+    connections: &ConnectionRecords,
     options: &PdbReadOptions,
 ) -> PdbResult<PdbReading> {
     // Atoms of the first model; of alternative locations, the atoms without
-    // one and those of the first.
+    // one and those of the first; of residues modelled as alternatives of
+    // each other, one.
+    let mut first_alternative: HashMap<usize, Option<usize>> = HashMap::new();
+    let located = pdb
+        .atoms_with_hierarchy()
+        .filter(|hierarchy| {
+            let residue = hierarchy.residue();
+            let conformer = hierarchy.conformer();
+            let alternative = *first_alternative
+                .entry(std::ptr::from_ref(residue) as usize)
+                .or_insert_with(|| {
+                    residue
+                        .conformers()
+                        .find(|conformer| conformer.alternative_location().is_some())
+                        .map(|conformer| std::ptr::from_ref(conformer) as usize)
+                });
+            conformer.alternative_location().is_none()
+                || Some(std::ptr::from_ref(conformer) as usize) == alternative
+        })
+        .collect::<Vec<_>>();
+    let alternatives = alternative_residues(&located);
     let mut residues: Vec<ResidueMeta> = Vec::new();
     let mut residue_index: HashMap<usize, usize> = HashMap::new();
-    let mut first_alternative: HashMap<usize, Option<usize>> = HashMap::new();
     let mut atoms: Vec<StructureAtom> = Vec::new();
     let mut atom_index: HashMap<usize, usize> = HashMap::new();
     let mut atoms_by_serial: HashMap<usize, usize> = HashMap::new();
+    // Ends of `_struct_conn`/`LINK` connections by sequence number, matched
+    // to atoms as they are read.
+    let references = connections
+        .covalent
+        .iter()
+        .flat_map(|(first, second)| [first, second])
+        .collect::<Vec<_>>();
+    let mut references_by_sequence: HashMap<isize, Vec<usize>> = HashMap::new();
+    for (index, reference) in references.iter().enumerate() {
+        references_by_sequence
+            .entry(reference.sequence)
+            .or_default()
+            .push(index);
+    }
+    let mut referenced_atoms: Vec<Option<usize>> = vec![None; references.len()];
     let mut seen_names: HashSet<(usize, String)> = HashSet::new();
-    for hierarchy in pdb.atoms_with_hierarchy() {
+    for hierarchy in &located {
         let residue = hierarchy.residue();
         let residue_key = std::ptr::from_ref(residue) as usize;
-        let conformer = hierarchy.conformer();
-        let alternative = *first_alternative.entry(residue_key).or_insert_with(|| {
-            residue
-                .conformers()
-                .find(|conformer| conformer.alternative_location().is_some())
-                .map(|conformer| std::ptr::from_ref(conformer) as usize)
-        });
-        if conformer.alternative_location().is_some()
-            && Some(std::ptr::from_ref(conformer) as usize) != alternative
-        {
+        if alternatives.contains(&residue_key) {
             continue;
         }
+        let conformer = hierarchy.conformer();
         let next = residues.len();
         let index = *residue_index.entry(residue_key).or_insert_with(|| {
             let parsed_name = residue.name().unwrap_or("UNK");
@@ -598,6 +811,18 @@ fn read_structure(
         atoms_by_serial
             .entry(atom.serial_number())
             .or_insert(atoms.len());
+        let (sequence, insertion_code) = residue.id();
+        for &reference in references_by_sequence.get(&sequence).into_iter().flatten() {
+            let wanted = references[reference];
+            if referenced_atoms[reference].is_none()
+                && wanted.atom == atom.name()
+                && wanted.chain == hierarchy.chain().id()
+                && wanted.insertion_code.as_deref() == insertion_code
+                && wanted.residue.eq_ignore_ascii_case(conformer.name())
+            {
+                referenced_atoms[reference] = Some(atoms.len());
+            }
+        }
         atoms.push(StructureAtom {
             residue: index,
             name: atom.name().to_string(),
@@ -619,6 +844,12 @@ fn read_structure(
         if let (Some(first), Some(second)) =
             (atoms_by_serial.get(&first), atoms_by_serial.get(&second))
         {
+            explicit.push((*first, *second));
+        }
+    }
+    // `_struct_conn` and `LINK`, which pdbtbx does not read.
+    for pair in referenced_atoms.chunks(2) {
+        if let [Some(first), Some(second)] = pair {
             explicit.push((*first, *second));
         }
     }
@@ -691,9 +922,9 @@ fn read_structure(
     // Read every ring unit: carbons, substituents, linkage, aglycone.
     let mut coordinate_readings: HashMap<usize, CoordinateReading> = HashMap::new();
     let mut links: Vec<Link> = Vec::new();
-    // The attachment site is the residue an explicit record (CONECT, LINK)
-    // bonds the glycan to, as before; a contact perceived from distances
-    // never names it.
+    // The attachment site is the residue an explicit record (CONECT, LINK,
+    // `_struct_conn`) bonds the glycan to; a contact perceived from
+    // distances names it only in a file that records no connections.
     let explicit_bonds = explicit
         .iter()
         .map(|&(first, second)| (first.min(second), first.max(second)))
@@ -753,6 +984,7 @@ fn read_structure(
                                         child: unit_index,
                                         parent_position: target_position,
                                         child_position: position,
+                                        bridge: glycosidic_bridge(&element),
                                     }
                                 } else {
                                     Link {
@@ -760,6 +992,7 @@ fn read_structure(
                                         child: owner,
                                         parent_position: position,
                                         child_position: target_position,
+                                        bridge: glycosidic_bridge(&element),
                                     }
                                 });
                             } else {
@@ -768,6 +1001,7 @@ fn read_structure(
                                     child: unit_index,
                                     parent_position: target_position,
                                     child_position: position,
+                                    bridge: glycosidic_bridge(&element),
                                 });
                             }
                         }
@@ -884,9 +1118,13 @@ fn read_structure(
     links.extend(name_only.links());
     let name_substituents = name_only.substituents();
     // Residues bonded by an explicit record to a glycan residue, other than
-    // glycan residues and its substituents.
+    // glycan residues and its substituents. A record the bond graph did not
+    // take (a metal coordination, atoms more than 3 Å apart) names none.
     let mut explicit_attachments: HashMap<usize, usize> = HashMap::new();
     for &(first, second) in &explicit {
+        if !structure.neighbors[first].contains(&second) {
+            continue;
+        }
         let (first_residue, second_residue) = (
             structure.atoms[first].residue,
             structure.atoms[second].residue,
@@ -904,6 +1142,52 @@ fn read_structure(
             }
         }
     }
+
+    // A file that records no covalent connection between residues (a model
+    // written without `LINK` or `_struct_conn`): the residue whose atom is
+    // bonded, by distance, to the anomeric carbon of a glycan's reducing
+    // end, or to its anomeric heteroatom, is its aglycone (an ASN ND2, SER
+    // OG, THR OG1, HYP OD1, TRP CD1 of a C-mannoside, a ligand). Glycan
+    // residues, their substituents, water and GLYCAM's `ROH` are none.
+    let perceived_attachment = |unit_index: usize| -> Option<usize> {
+        let unit = &units[unit_index];
+        let carbon = unit.ring.as_ref()?.anomeric_carbon();
+        let candidate = |from: usize, atom: usize, elements: &[&str]| {
+            let other = &structure.atoms[atom];
+            let residue = other.residue;
+            let limit = attachment_distance(&other.element)?;
+            let distance = geometry::distance(structure.atoms[from].position, other.position);
+            (residue != unit.residue
+                && elements.contains(&other.element.as_str())
+                && distance <= limit
+                && !unit_of_residue.contains_key(&residue)
+                && !substituent_residues.contains(&residue)
+                && !NOT_AN_AGLYCONE.contains(&residues[residue].name.to_ascii_uppercase().as_str()))
+            .then_some((distance, residue))
+        };
+        let direct = structure
+            .heavy_neighbors(carbon)
+            .filter_map(|atom| candidate(carbon, atom, &["N", "O", "S", "C"]));
+        let through_oxygen = structure
+            .heavy_neighbors(carbon)
+            .filter(|atom| {
+                structure.atoms[*atom].residue == unit.residue
+                    && matches!(structure.atoms[*atom].element.as_str(), "O" | "N" | "S")
+                    && !unit
+                        .ring
+                        .as_ref()
+                        .is_some_and(|ring| ring.ring.contains(atom))
+            })
+            .flat_map(|heteroatom| {
+                structure
+                    .heavy_neighbors(heteroatom)
+                    .filter_map(move |atom| candidate(heteroatom, atom, &["C"]))
+            });
+        direct
+            .chain(through_oxygen)
+            .min_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, residue)| residue)
+    };
 
     // A child has one parent.
     links.sort_unstable();
@@ -995,24 +1279,43 @@ fn read_structure(
                 centres: record.centres,
             });
         }
-        for link in links
+        let members_links = links
             .iter()
             .filter(|link| members.contains(&link.parent) && members.contains(&link.child))
-        {
-            graph.add_linkage(
-                nodes[&link.parent],
-                nodes[&link.child],
-                Linkage::new(
-                    CarbonPosition(link.parent_position),
-                    CarbonPosition(link.child_position),
-                ),
-            );
-        }
+            .collect::<Vec<_>>();
+        // A glycan in which every residue has a parent is a ring (a
+        // cyclodextrin): its root is a residue of the ring, and the linkage
+        // into the root closes it.
         let root = component
             .iter()
             .copied()
             .find(|unit| !has_parent.contains(unit))
-            .unwrap_or(component[0]);
+            .unwrap_or_else(|| {
+                let parent_of = members_links
+                    .iter()
+                    .map(|link| (link.child, link.parent))
+                    .collect::<HashMap<_, _>>();
+                let mut path = vec![component[0]];
+                let mut current = component[0];
+                while let Some(&parent) = parent_of.get(&current) {
+                    if let Some(start) = path.iter().position(|unit| *unit == parent) {
+                        return path[start..].iter().copied().min().unwrap_or(parent);
+                    }
+                    path.push(parent);
+                    current = parent;
+                }
+                component[0]
+            });
+        let closed = has_parent.contains(&root);
+        for link in members_links {
+            let mut linkage = Linkage::new(
+                CarbonPosition(link.parent_position),
+                CarbonPosition(link.child_position),
+            );
+            linkage.map_code = link.bridge.map(str::to_string);
+            linkage.cyclic = closed && link.child == root;
+            graph.add_linkage(nodes[&link.parent], nodes[&link.child], linkage);
+        }
         graph.set_root(nodes[&root]);
         let attachment_site = aglycone
             .get(&root)
@@ -1022,6 +1325,12 @@ fn read_structure(
                     .iter()
                     .find_map(|unit| explicit_attachments.get(&units[*unit].residue))
                     .map(|residue| residues[*residue].site())
+            })
+            .or_else(|| {
+                (!connections.any)
+                    .then(|| perceived_attachment(root))
+                    .flatten()
+                    .map(|residue| residues[residue].site())
             })
             .or_else(|| Some(residues[units[root].residue].site()));
         reading.glycans.push(ExtractedGlycanWithProvenance {
@@ -1228,6 +1537,7 @@ impl NameOnly<'_> {
                 child,
                 parent_position,
                 child_position,
+                bridge: None,
             });
         }
         links

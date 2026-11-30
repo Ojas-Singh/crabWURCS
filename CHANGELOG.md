@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+Fixes found by reading 2,891 wwPDB archive entries (lectin–glycan
+complexes) as mmCIF.
+
+- **mmCIF covalent connections are read.** pdbtbx reads neither mmCIF
+  `_struct_conn` nor PDB `LINK` records, so in an mmCIF file the attachment
+  site of every glycan fell back to its root residue (1EO8: `A/NAG/440` for
+  the N-glycan on `A/ASN/81`), and a PDB file with `LINK` but no `CONECT`
+  records lost the same bonds. `_struct_conn` rows of type `covale*` and
+  `LINK` records are now explicit bonds, matched to atoms by author chain,
+  sequence number, insertion code, residue and atom name (label identifiers
+  when the author ones are absent); connections to a symmetry mate are left
+  out. Archive mmCIF and PDB files of an entry give the same glycans and
+  sites. Glycans whose glycosidic bonds are too long to perceive from
+  distances, but recorded, are no longer split (1GUI, 1FZC, 6B3M).
+- **Attachment sites from distances when a file records no connections.** In
+  a file without any `LINK` record or `covale` `_struct_conn` row (models
+  from modelling and simulation programs), the attachment site is the
+  residue bonded by distance to the anomeric carbon of the glycan's root (N,
+  O, S or C within 1.75 Å, S within 2.0 Å: an Asn ND2, Ser OG, Thr OG1, Hyp
+  OD1, the Trp CD1 of a C-mannoside, a ligand), or whose carbon is bonded to
+  its anomeric heteroatom. Water and GLYCAM's `ROH` are never a site. A file
+  that records its connections is never second-guessed.
+- **A metal coordination is no attachment.** A `CONECT` or `LINK` record of
+  a metal ion bonded to a sugar oxygen named the ion as the site (1K9I:
+  `A/CA/406` for the pentasaccharide that coordinates the calcium of
+  DC-SIGN); only records the bond graph takes (two organic atoms within
+  3 Å) name a site.
+- **Archive mmCIF files with inconsistent space-group items are read.** 140
+  of the 2,891 entries failed with `InvalidatingError: Space group does not
+  match` (31NP: `_symmetry.space_group_name_H-M 'I 1 2 1'` with
+  `_symmetry.space_group_name_Hall 'C 2y (x,y,-x+z)'`). Such a file is read
+  again without its space-group and cell items, which the extractor does not
+  use; any other parse error is still reported. A file whose space group or
+  cell is unknown (`?`) is read without them at once (pdbtbx panicked).
+- **An anomer deposited as a second residue is read once.** Archive entries
+  model an α/β mixture as two residues on the same atoms (4D52: `GXL` 1316
+  and `GIV` 2316, both in alternative location A; 1AXZ: `GLA` 401 in A,
+  `GAL` 402 in B). Read together, their atoms bonded to each other: every
+  centre was unreadable (`Res4`) or the pair read as a 1-1-linked
+  disaccharide (`GalA(b1-1)Gal(a1-`). Of two HETATM residues with three or
+  more heavy atoms within 0.6 Å of each other, the one in the first
+  alternative location, then of higher occupancy, then first in the file is
+  read. This was the cause of the failing glycans with GXL/GIV (L-Gal now
+  reads as `L-Gal`) and with MAN, GAL, NAG, GLC, FUC and their anomers.
+- **Thioglycosides keep their sulfur.** A glycosidic bond through S or N is
+  a WURCS bridge (`*S*`, `*N*`): thiodigalactoside (1A78, `YIO`) is
+  `a1-b1*S*`, `Gal(b1-SH-1)Gal(b1-` (it read as an O-glycoside).
+- A terminal carbon with one N, S or F (6-amino-6-deoxy, 6-deoxy-6-fluoro,
+  a 6-S link) is a hydroxymethyl position carrying that group (`6*F`); it
+  was unreadable (`x`).
+- A cyclic glycan (a cyclodextrin) is rooted on its ring and its closing
+  linkage is marked cyclic, so IUPAC condensed keeps it (`4)Glc(a1-4)…`);
+  the closing linkage was dropped.
+- **IUPAC condensed never guesses a residue name.** A residue the registry
+  does not name was written with a name guessed from its skeleton, which
+  read back as another residue or not at all: `Res4`, `Res41Me`, `Res7`,
+  `GalA` for a heptose, `GlcA` for a sialic acid with an inverted C6, `Fuc`
+  for a 3-deoxy-GlcNAc, `Man1Me` for a methyl mannoside whose C6 was
+  undetermined, `Neu5Ac2Me` for a 9-amino-Neu5Ac2Me. A name is now written
+  only when it reads back as the same residue; otherwise writing IUPAC
+  condensed, IUPAC extended or GLYCAM is a `ConversionError` naming the
+  residue's UniqueRES (`residue ax221m-1a_1-5_1*OC (no IUPAC condensed
+  name) cannot be represented in IUPAC without losing information`). The
+  residues without a name are listed in the formats documentation.
+- **Phosphates in IUPAC condensed.** `Man6P`, `GlcNAc1P`: a phosphate
+  (`OPO/3O/3=O`) is written (it was a `ConversionError`) and read (it was
+  silently dropped: `Man6P(a1-` read as `Man(a1-`).
+- IUPAC condensed `GlcN6S` reads its 6-O-sulfate (an O-sulfate right after
+  `N` was dropped).
+
+### Output changes
+
+- mmCIF glycans attached to a protein report the protein residue
+  (`A/ASN/81`) where they reported their root residue (`A/NAG/440`); so do
+  PDB files with `LINK` records and no `CONECT` records, and files without
+  any connection records.
+- Glycans with a residue deposited twice lose the duplicate; S- and
+  N-glycosidic bonds carry a bridge in WURCS (`a1-b1*S*`) and IUPAC
+  (`b1-SH-1`); cyclodextrins are written cyclic in IUPAC.
+- IUPAC condensed, IUPAC extended and GLYCAM of residues without a name (see
+  above) are a `ConversionError` where a guessed name was written;
+  phosphorylated residues are written (`Man6P(a1-`, GLYCAM `DManp[6P]`,
+  which GLYCAM reading rejects) where they were an error.
+
 ## 0.4.0 - 2026-11-05
 
 Drawings can be laid out for a figure, uncertainty is drawn the SNFG way, and

@@ -2,8 +2,9 @@
 //!
 //! Nothing here reads an atom name or a residue name to decide chemistry:
 //! bonds come from elements and distances (plus explicit `CONECT`/`LINK`
-//! records), rings and the carbon numbering from the bond graph, and every
-//! configuration from a signed volume. Atom names are used in exactly one
+//! records and mmCIF `_struct_conn` connections), rings and the carbon
+//! numbering from the bond graph, and every configuration from a signed
+//! volume. Atom names are used in exactly one
 //! place, as a tie-break hint when the graph cannot tell the anomeric carbon
 //! from the ring-closing carbon (a pentopyranose with its O1 missing).
 //!
@@ -98,6 +99,10 @@ fn covalent_radius(element: &str) -> Option<f64> {
 
 fn distance_squared(left: [f64; 3], right: [f64; 3]) -> f64 {
     (0..3).map(|axis| (left[axis] - right[axis]).powi(2)).sum()
+}
+
+pub(crate) fn distance(left: [f64; 3], right: [f64; 3]) -> f64 {
+    distance_squared(left, right).sqrt()
 }
 
 fn subtract(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
@@ -616,7 +621,9 @@ pub(crate) fn carbon_readings(structure: &Structure, unit: &RingUnit) -> Vec<Car
             let terminal = index == 0 || index + 1 == count;
             if terminal {
                 // The ring oxygen is a substituent of a terminal ring carbon
-                // (C5 of a pentopyranose).
+                // (C5 of a pentopyranose). One heteroatom other than oxygen
+                // (6-amino-6-deoxy, 6-deoxy-6-fluoro, a 6-thio link) is a
+                // CH2-X carbon too; its group is read as a substituent.
                 let mut oxygens = exocyclic
                     .iter()
                     .filter(|atom| structure.atoms[**atom].is("O"))
@@ -624,13 +631,14 @@ pub(crate) fn carbon_readings(structure: &Structure, unit: &RingUnit) -> Vec<Car
                 if index == unit.ring_end {
                     oxygens += 1;
                 }
-                if exocyclic.iter().any(|atom| !structure.atoms[*atom].is("O")) {
+                if exocyclic.iter().any(|atom| !structure.is_heteroatom(*atom)) {
                     return CarbonReading::Unreadable;
                 }
-                let code = match oxygens {
-                    0 => 'm',
-                    1 => 'h',
-                    2 => 'A',
+                let others = exocyclic.len() + usize::from(index == unit.ring_end) - oxygens;
+                let code = match (oxygens, others) {
+                    (0, 0) => 'm',
+                    (1, 0) | (0, 1) => 'h',
+                    (2, 0) => 'A',
                     _ => return CarbonReading::Unreadable,
                 };
                 return CarbonReading::Terminal {
